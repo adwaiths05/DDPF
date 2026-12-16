@@ -1,5 +1,5 @@
+"""Checkpoint-aware image/folder inference for DDPF-Net V1 and V2."""
 import argparse
-import glob
 import json
 import os
 from pathlib import Path
@@ -7,22 +7,26 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from scipy.ndimage import maximum_filter
 
-from DDPF_Net_last_hope import DDPFNetLastHope, DENSITY_SCALE, BORDER_MASK, MIN_DISTANCE, IMAGE_SIZE
+try:  # supports both `python inference.py` and `python -m ddpf.inference`
+    import config as cfg
+    from evaluation import predict_scene
+    from models import architecture_from_state_dict, build_model, load_compatible_state_dict
+    from utils import extract_points, localization_geometry, set_active_checkpoint_threshold
+except ImportError:  # pragma: no cover
+    from . import config as cfg
+    from .evaluation import predict_scene
+    from .models import architecture_from_state_dict, build_model, load_compatible_state_dict
+    from .utils import extract_points, localization_geometry, set_active_checkpoint_threshold
 
 
-def resolve_checkpoint_path(ckpt: str | None = None) -> str:
+def resolve_checkpoint_path(ckpt=None):
     if ckpt:
         return ckpt
-
     candidates = [
-        Path(__file__).resolve().parent / "op" / "best_balanced_ddpfnet_final_try.pth",
-        Path(__file__).resolve().parent / "fin" / "best_balanced_ddpfnet_final_try.pth",
-        Path(__file__).resolve().parent / "fin_try" / "best_balanced_ddpfnet_final_try.pth",
-        Path(__file__).resolve().parent / "final_try" / "best_balanced_ddpfnet_final_try.pth",
-        Path(__file__).resolve().parent / "lasthope" / "best_balanced_ddpfnet_last_hope.pth",
-        Path(__file__).resolve().parent / "last_hope_checkpoint" / "best_balanced_ddpfnet_last_hope.pth",
+        Path(__file__).resolve().parent / "fin_try_v2_tiled" / "best_balanced_ddpfnet.pth",
+        Path(__file__).resolve().parent / "fin_try_v2" / "best_balanced_ddpfnet.pth",
+        Path(__file__).resolve().parent / "fin_try" / "best_balanced_ddpfnet.pth",
     ]
     for candidate in candidates:
         if candidate.exists():
@@ -30,230 +34,125 @@ def resolve_checkpoint_path(ckpt: str | None = None) -> str:
     return str(candidates[0])
 
 
-def sanitize_name(value: str) -> str:
-    safe = ''.join(ch if ch.isalnum() or ch in ['-', '_'] else '_' for ch in value)
-    return safe.strip('_') or 'results'
-
-
-def load_model(checkpoint_path: str):
+def load_model(checkpoint_path):
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = DDPFNetLastHope(pretrained=False).to(device)
-    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    state_dict = ckpt.get('model_state_dict', ckpt)
-    model.load_state_dict(state_dict, strict=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    state_dict = checkpoint.get("model_state_dict", checkpoint)
+    architecture = architecture_from_state_dict(state_dict, checkpoint.get("config", {}).get("architecture"))
+    model_kwargs = {}
+    if architecture == "v2":
+        saved = checkpoint.get("config", {})
+        if "eval_image_size" in saved:
+            cfg.EVAL_IMAGE_SIZE = int(saved["eval_image_size"])
+        if "train_crop_from_full" in saved:
+            cfg.TRAIN_CROP_FROM_FULL = bool(saved["train_crop_from_full"])
+        model_kwargs = {"localization_target_scale": saved.get("localization_target_scale", 1),
+                        "dedicated_localization": saved.get("v2_dedicated_localization", True),
+                        "localization_head_channels": tuple(saved.get("v2_localization_head_channels", cfg.V2_LOCALIZATION_HEAD_CHANNELS)),
+                        "global_count_gate": saved.get("v2_global_count_gate", False),
+                        "density_activation": saved.get("v2_density_activation", "softplus")}
+    model = build_model(architecture, pretrained=False, **model_kwargs).to(device)
+    result, loaded = load_compatible_state_dict(model, state_dict)
+    if not loaded:
+        raise RuntimeError("No checkpoint tensors match the selected DDPF model")
+    if architecture in {"v1", "legacy"} and (result.missing_keys or result.unexpected_keys):
+        raise RuntimeError(f"Incompatible {architecture} checkpoint: missing={result.missing_keys}, unexpected={result.unexpected_keys}")
+    set_active_checkpoint_threshold(checkpoint)
     model.eval()
-    return model, device
+    return model, device, checkpoint
 
 
-def preprocess_image(image_path: str):
+def preprocess_image(image_path):
     image = cv2.imread(image_path)
     if image is None:
         raise FileNotFoundError(f"Image could not be read: {image_path}")
-
     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     original_h, original_w = image.shape[:2]
-    scale = IMAGE_SIZE / max(original_h, original_w)
-    new_w, new_h = int(original_w * scale), int(original_h * scale)
+    target_long = int(getattr(cfg, "EVAL_IMAGE_SIZE", cfg.IMAGE_SIZE)) if getattr(cfg, "TRAIN_CROP_FROM_FULL", False) else cfg.IMAGE_SIZE
+    scale = target_long / max(original_h, original_w)
+    new_w, new_h = int(round(original_w * scale)), int(round(original_h * scale))
     resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-    pad_w, pad_h = IMAGE_SIZE - new_w, IMAGE_SIZE - new_h
-    padded = cv2.copyMakeBorder(resized, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    pad_h = max(0, cfg.IMAGE_SIZE - new_h)
+    pad_w = max(0, cfg.IMAGE_SIZE - new_w)
+    padded = cv2.copyMakeBorder(resized, 0, pad_h, 0, pad_w,
+                                cv2.BORDER_CONSTANT, value=(0, 0, 0)) if (pad_h > 0 or pad_w > 0) else resized
+    tensor = padded.astype(np.float32) / 255.0
+    tensor = (tensor - np.asarray((0.485, 0.456, 0.406), dtype=np.float32)) / np.asarray((0.229, 0.224, 0.225), dtype=np.float32)
+    return image, torch.from_numpy(tensor.transpose(2, 0, 1)).unsqueeze(0), scale, (original_h, original_w)
 
-    img_tensor = padded.astype(np.float32).transpose(2, 0, 1)
-    img_tensor = torch.from_numpy(img_tensor).float().unsqueeze(0)
-    return image, img_tensor, scale, (original_h, original_w)
 
-
-def build_json_payload(image_name: str, image_arr, density_map, heatmap_logits, offset_map, scale, original_h, original_w, threshold, min_distance):
-    total_area_pixels = original_w * original_h
-    density_based_count = float(np.sum(density_map) / DENSITY_SCALE)
-    overall_density_score = (density_based_count / total_area_pixels) * 10000 if total_area_pixels > 0 else 0.0
-
-    h, w = density_map.shape
-    mid_h, mid_w = h // 2, w // 2
-    regions = {
-        'top_left': density_map[0:mid_h, 0:mid_w],
-        'top_right': density_map[0:mid_h, mid_w:w],
-        'bottom_left': density_map[mid_h:h, 0:mid_w],
-        'bottom_right': density_map[mid_h:h, mid_w:w],
+def build_json_payload(image_name, density_map, heatmap_logits, offset_map, scale,
+                       original_h, original_w, threshold, min_distance):
+    density_count = float(density_map.sum() / cfg.DENSITY_SCALE)
+    heatmap = 1.0 / (1.0 + np.exp(-heatmap_logits))
+    # Offsets remain signed end-to-end: no [0, 1] clipping is applied here.
+    loc_geometry = localization_geometry()
+    points = extract_points(heatmap, offset_map, threshold, min_distance, loc_geometry["border_mask"])
+    loc_scale_y = heatmap.shape[0] / density_map.shape[0]
+    loc_scale_x = heatmap.shape[1] / density_map.shape[1]
+    heads = [
+        {"x": round(float(x / loc_scale_x / scale), 2),
+         "y": round(float(y / loc_scale_y / scale), 2),
+         "confidence": round(float(heatmap[int(np.clip(round(y), 0, heatmap.shape[0] - 1)),
+                                            int(np.clip(round(x), 0, heatmap.shape[1] - 1))]), 3)}
+        for x, y in points
+        if 0 <= x / loc_scale_x < density_map.shape[1] and 0 <= y / loc_scale_y < density_map.shape[0]
+    ]
+    return {
+        "image_file": image_name,
+        "original_resolution": f"{original_w}x{original_h}",
+        "overall_metrics": {"density_based_count": round(density_count, 2),
+                            "localization_based_count": len(heads)},
+        "postprocessing": {"threshold": threshold, "min_distance": min_distance,
+                           "offset_convention": "signed rounded-centre residual"},
+        "detected_heads": heads,
     }
 
-    regional_analysis = {}
-    region_area_pixels = total_area_pixels / 4.0
-    for region_name, region_data in regions.items():
-        region_count = float(np.sum(region_data) / DENSITY_SCALE)
-        region_score = (region_count / region_area_pixels) * 10000 if region_area_pixels > 0 else 0.0
-        regional_analysis[region_name] = {
-            'estimated_count': round(region_count, 2),
-            'density_score': round(region_score, 3),
-        }
 
-    heatmap_probs = 1.0 / (1.0 + np.exp(-heatmap_logits))
-    local_max = maximum_filter(heatmap_probs, size=min_distance)
-    peaks = (heatmap_probs == local_max) & (heatmap_probs > threshold)
-    ys, xs = np.where(peaks)
-
-    detected_heads = []
-    for x, y in zip(xs, ys):
-        dx = np.clip(offset_map[0, y, x], 0.0, 1.0)
-        dy = np.clip(offset_map[1, y, x], 0.0, 1.0)
-        px, py = float(x + dx), float(y + dy)
-        if px >= IMAGE_SIZE or py >= IMAGE_SIZE:
-            continue
-
-        orig_px = px / scale
-        orig_py = py / scale
-        confidence = float(heatmap_probs[y, x])
-
-        detected_heads.append({
-            'x': round(orig_px, 2),
-            'y': round(orig_py, 2),
-            'confidence': round(confidence, 3),
-        })
-
-    final_output = {
-        'image_file': image_name,
-        'original_resolution': f'{original_w}x{original_h}',
-        'overall_metrics': {
-            'density_based_count': round(density_based_count, 2),
-            'localization_based_count': len(detected_heads),
-            'overall_density_score': round(overall_density_score, 3),
-        },
-        'regional_analysis': regional_analysis,
-        'detected_heads': detected_heads,
-    }
-    return final_output
-
-
-def save_json_result(output_dir: Path, filename: str, payload: dict):
-    output_dir.mkdir(parents=True, exist_ok=True)
-    file_path = output_dir / filename
-    with open(file_path, 'w', encoding='utf-8') as f:
-        json.dump(payload, f, indent=2)
-    return str(file_path)
-
-
-def process_single_image(image_path: str, checkpoint_path: str, threshold: float, min_distance: int, output_root: str = 'inference_json_results'):
-    model, device = load_model(checkpoint_path)
-
-    image, tensor, scale, (original_h, original_w) = preprocess_image(image_path)
+@torch.no_grad()
+def process_image(image_path, model, device, threshold, min_distance):
+    _, tensor, scale, (original_h, original_w) = preprocess_image(image_path)
     tensor = tensor.to(device)
-
-    with torch.no_grad():
-        amp_dtype = torch.bfloat16 if (device.type == 'cuda' and torch.cuda.is_bf16_supported()) else torch.float16
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == 'cuda')):
-            outputs = model(tensor)
-
-    density_map = outputs['density'][0, 0].cpu().float().numpy()
-    heatmap_logits = outputs['heatmap_logits'][0, 0].cpu().float().numpy()
-    offset_map = outputs['offset'][0].cpu().float().numpy()
-
-    payload = build_json_payload(
-        image_name=os.path.basename(image_path),
-        image_arr=image,
-        density_map=density_map,
-        heatmap_logits=heatmap_logits,
-        offset_map=offset_map,
-        scale=scale,
-        original_h=original_h,
-        original_w=original_w,
-        threshold=threshold,
-        min_distance=min_distance,
+    amp_dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float16
+    outputs = predict_scene(model, tensor, device, amp_dtype, use_tta=bool(getattr(cfg, "USE_TTA_FOR_TEST", False)))
+    return build_json_payload(
+        Path(image_path).name, outputs["density"][0, 0].float().cpu().numpy(),
+        outputs["heatmap_logits"][0, 0].float().cpu().numpy(), outputs["offset"][0].float().cpu().numpy(),
+        scale, original_h, original_w, threshold, min_distance,
     )
 
-    parent_name = sanitize_name(str(Path(image_path).resolve().parent.name))
-    target_dir = Path(output_root) / parent_name
-    if not target_dir.exists():
-        target_dir.mkdir(parents=True, exist_ok=True)
-    file_name = f"result_{Path(image_path).stem}.json"
-    saved_path = save_json_result(target_dir, file_name, payload)
 
-    print(f"Saved JSON for {os.path.basename(image_path)} to {saved_path}")
-    print(f"Density count: {payload['overall_metrics']['density_based_count']:.2f} | peaks: {payload['overall_metrics']['localization_based_count']}")
-    return payload, saved_path
-
-
-def process_folder(input_dir: str, checkpoint_path: str, threshold: float, min_distance: int, output_root: str = 'inference_json_results'):
-    folder_path = Path(input_dir).resolve()
-    if not folder_path.exists() or not folder_path.is_dir():
-        raise FileNotFoundError(f"Folder not found: {input_dir}")
-
-    supported_exts = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff')
-    image_files = sorted(
-        [p for p in folder_path.iterdir() if p.is_file() and p.suffix.lower() in supported_exts],
-        key=lambda p: p.name.lower(),
+def run(input_path, checkpoint_path=None, threshold=None, min_distance=None, output_root="inference_json_results"):
+    resolved = resolve_checkpoint_path(checkpoint_path)
+    model, device, checkpoint = load_model(resolved)
+    threshold = cfg.ACTIVE_PEAK_THRESHOLD if threshold is None else threshold
+    min_distance = localization_geometry()["min_distance"] if min_distance is None else min_distance
+    source = Path(input_path)
+    images = [source] if source.is_file() else sorted(
+        p for p in source.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
     )
-
-    if not image_files:
-        raise FileNotFoundError(f"No supported image files were found in: {input_dir}")
-
-    model, device = load_model(checkpoint_path)
-    result_bundle = []
-    folder_output_dir = Path(output_root) / sanitize_name(folder_path.name)
-    folder_output_dir.mkdir(parents=True, exist_ok=True)
-
-    for image_file in image_files:
-        image, tensor, scale, (original_h, original_w) = preprocess_image(str(image_file))
-        tensor = tensor.to(device)
-
-        with torch.no_grad():
-            amp_dtype = torch.bfloat16 if (device.type == 'cuda' and torch.cuda.is_bf16_supported()) else torch.float16
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == 'cuda')):
-                outputs = model(tensor)
-
-        density_map = outputs['density'][0, 0].cpu().float().numpy()
-        heatmap_logits = outputs['heatmap_logits'][0, 0].cpu().float().numpy()
-        offset_map = outputs['offset'][0].cpu().float().numpy()
-
-        payload = build_json_payload(
-            image_name=image_file.name,
-            image_arr=image,
-            density_map=density_map,
-            heatmap_logits=heatmap_logits,
-            offset_map=offset_map,
-            scale=scale,
-            original_h=original_h,
-            original_w=original_w,
-            threshold=threshold,
-            min_distance=min_distance,
-        )
-
-        file_name = f"result_{image_file.stem}.json"
-        saved_path = save_json_result(folder_output_dir, file_name, payload)
-        result_bundle.append({
-            'image_file': image_file.name,
-            'json_path': saved_path,
-            'density_based_count': payload['overall_metrics']['density_based_count'],
-            'localization_based_count': payload['overall_metrics']['localization_based_count'],
-        })
-
-    summary = {
-        'source_folder': str(folder_path),
-        'output_folder': str(folder_output_dir),
-        'num_images': len(result_bundle),
-        'results': result_bundle,
-    }
-    summary_path = save_json_result(folder_output_dir, 'summary.json', summary)
-    print(f"Saved folder results to {folder_output_dir}")
-    print(f"Summary JSON: {summary_path}")
-    return summary, summary_path
+    if not images:
+        raise FileNotFoundError(f"No images found at: {input_path}")
+    output_dir = Path(output_root) / source.stem
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for image in images:
+        result = process_image(str(image), model, device, threshold, min_distance)
+        (output_dir / f"result_{image.stem}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        results.append(result)
+    summary = {"checkpoint": resolved, "architecture": architecture_from_state_dict(checkpoint.get("model_state_dict", checkpoint), checkpoint.get("config", {}).get("architecture")), "results": results}
+    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Run DDPF-Net inference on an image or folder and save JSON results.')
-    parser.add_argument('--input', type=str, required=True, help='Path to an image file or a folder of images.')
-    parser.add_argument('--ckpt', type=str, default=None, help='Path to checkpoint. Defaults to op/best_balanced_ddpfnet_final_try.pth.')
-    parser.add_argument('--thresh', type=float, default=0.30, help='Peak threshold for detection.')
-    parser.add_argument('--min_dist', type=int, default=MIN_DISTANCE, help='Minimum distance between detected peaks.')
-    parser.add_argument('--output-root', type=str, default='inference_json_results', help='Root folder for saved JSON outputs.')
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run DDPF-Net V1/V2 inference and save JSON results")
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--ckpt")
+    parser.add_argument("--thresh", type=float, default=None)
+    parser.add_argument("--min-dist", type=int, default=None)
+    parser.add_argument("--output-root", default="inference_json_results")
     args = parser.parse_args()
-
-    checkpoint_path = resolve_checkpoint_path(args.ckpt)
-    input_path = Path(args.input).resolve()
-
-    if input_path.is_dir():
-        process_folder(str(input_path), checkpoint_path, args.thresh, args.min_dist, args.output_root)
-    else:
-        process_single_image(str(input_path), checkpoint_path, args.thresh, args.min_dist, args.output_root)
+    run(args.input, args.ckpt, args.thresh, args.min_dist, args.output_root)

@@ -9,6 +9,8 @@ class CrossConsistencyLoss(nn.Module):
 
     def forward(self, density_pred, heatmap_logits):
         heatmap_prob = torch.sigmoid(heatmap_logits)
+        if heatmap_prob.shape[-2:] != density_pred.shape[-2:]:
+            heatmap_prob = F.interpolate(heatmap_prob, size=density_pred.shape[-2:], mode="bilinear", align_corners=False)
         B = density_pred.size(0)
         density_flat = density_pred.view(B, -1)
         d_min = density_flat.min(dim=1, keepdim=True)[0]
@@ -30,36 +32,129 @@ class WeightedDensityLoss(nn.Module):
         weighted = fg_mask * pixel_sq_err + self.bg_weight * bg_mask * pixel_sq_err
         return weighted.mean()
 
-def centernet_focal_loss(logits, target, alpha=0.85, gamma=2.0):
+
+def mass_preserving_downsample(x: torch.Tensor, size: int) -> torch.Tensor:
+    """Adaptive average pooling adjusted so the total density mass is unchanged."""
+    h, w = x.shape[-2:]
+    pooled = F.adaptive_avg_pool2d(x, (size, size))
+    return pooled * (float(h * w) / float(size * size))
+
+
+class SinkhornOTLoss(nn.Module):
+    """Entropic OT on normalized low-resolution density distributions."""
+    def __init__(self, downsample=32, epsilon=0.08, iterations=30):
+        super().__init__()
+        self.downsample = int(downsample)
+        self.epsilon = float(epsilon)
+        self.iterations = int(iterations)
+        grid_y, grid_x = torch.meshgrid(
+            torch.linspace(0, 1, self.downsample), torch.linspace(0, 1, self.downsample), indexing="ij"
+        )
+        coords = torch.stack((grid_x.flatten(), grid_y.flatten()), dim=1)
+        self.register_buffer("cost", torch.cdist(coords, coords).square(), persistent=False)
+
+    def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred = mass_preserving_downsample(prediction.float(), self.downsample).flatten(1).clamp_min(0)
+        truth = mass_preserving_downsample(target.float(), self.downsample).flatten(1).clamp_min(0)
+        pred_mass, truth_mass = pred.sum(1), truth.sum(1)
+        valid = (pred_mass > 1e-8) & (truth_mass > 1e-8)
+        if not valid.any():
+            return prediction.new_zeros(())
+        a = pred[valid] / pred_mass[valid, None]
+        b = truth[valid] / truth_mass[valid, None]
+        log_a, log_b = (a + 1e-12).log(), (b + 1e-12).log()
+        log_kernel = -self.cost.to(log_a) / self.epsilon
+        log_u = torch.zeros_like(log_a)
+        log_v = torch.zeros_like(log_b)
+        for _ in range(self.iterations):
+            log_u = log_a - torch.logsumexp(log_kernel[None] + log_v[:, None, :], dim=2)
+            log_v = log_b - torch.logsumexp(log_kernel[None] + log_u[:, :, None], dim=1)
+        transport = torch.exp(log_u[:, :, None] + log_kernel[None] + log_v[:, None, :])
+        return (transport * self.cost.to(transport)).sum(dim=(1, 2)).mean()
+
+
+class SpatialPyramidCountLoss(nn.Module):
+    """Multi-scale regional count L1 loss across spatial pyramid grids."""
+    def __init__(self, levels=(2, 4, 8, 16)):
+        super().__init__()
+        self.levels = tuple(int(g) for g in levels)
+
+    def forward(self, pred_density: torch.Tensor, gt_density: torch.Tensor) -> torch.Tensor:
+        if not self.levels:
+            return pred_density.new_zeros(())
+        pred_cnt_map = pred_density.float() / cfg.DENSITY_SCALE
+        gt_cnt_map = gt_density.float() / cfg.DENSITY_SCALE
+        h, w = pred_cnt_map.shape[-2:]
+        losses = []
+        for g in self.levels:
+            cell_area = float(h * w) / float(g * g)
+            pred_cells = F.adaptive_avg_pool2d(pred_cnt_map, (g, g)) * cell_area
+            gt_cells = F.adaptive_avg_pool2d(gt_cnt_map, (g, g)) * cell_area
+            losses.append((pred_cells - gt_cells).abs().sum(dim=(1, 2, 3)).mean())
+        return torch.stack(losses).mean()
+
+def centernet_focal_loss(logits, target, alpha=0.85, gamma=2.0,
+                         hard_negative_ratio=None, hard_negative_min=0):
+    """CentreNet focal loss with optional per-image hard-negative mining."""
     pred = torch.sigmoid(logits.float()).clamp(1e-4, 1.0 - 1e-4)
-    pos_inds = target.eq(1).float()
+    # Unit anchors are emitted by generate_heatmap. Use a tolerance rather
+    # than float equality so mixed precision cannot erase all positives.
+    pos_inds = target.ge(1.0 - 1e-6).float()
     neg_inds = target.lt(1).float()
     neg_weights = torch.pow(1.0 - target, 4)
-    pos_loss = alpha * torch.log(pred) * torch.pow(1.0 - pred, gamma) * pos_inds
-    neg_loss = (1.0 - alpha) * torch.log(1.0 - pred) * torch.pow(pred, gamma) * neg_weights * neg_inds
-    num_pos = pos_inds.sum()
-    return -neg_loss.sum() if num_pos < 1 else -(pos_loss.sum() + neg_loss.sum()) / num_pos
+    pos_loss = -alpha * torch.log(pred) * torch.pow(1.0 - pred, gamma) * pos_inds
+    neg_loss = -(1.0 - alpha) * torch.log(1.0 - pred) * torch.pow(pred, gamma) * neg_weights * neg_inds
+    if hard_negative_ratio is None:
+        num_pos = pos_inds.sum()
+        return neg_loss.sum() if num_pos < 1 else (pos_loss.sum() + neg_loss.sum()) / num_pos
+
+    # Per-image selection prevents dense scenes from dominating a batch and
+    # explicitly teaches the decoder to suppress its strongest false peaks.
+    losses = []
+    for pos_term, neg_term, pos_mask in zip(pos_loss, neg_loss, pos_inds):
+        num_pos = int(pos_mask.sum().item())
+        negatives = neg_term.flatten()
+        k = min(negatives.numel(), max(int(hard_negative_min), int(hard_negative_ratio * max(num_pos, 1))))
+        hard_neg = torch.topk(negatives, k=k, sorted=False).values.sum()
+        losses.append((pos_term.sum() + hard_neg) / max(num_pos, 1))
+    return torch.stack(losses).mean()
 
 class DDPFLoss(nn.Module):
     def __init__(
         self, density_weight=5.0, heatmap_weight=3.0, count_weight=10.0,
         consistency_weight=0.3, focal_alpha=0.85, focal_gamma=2.0,
         density_bg_weight=0.3, heatmap_bg_weight=0.0, offset_weight=0.03, center_weight=0.0,
+        count_normalizer=None, ot_weight=None, ot_downsample=None, ot_epsilon=None, ot_iterations=None,
+        hard_negative_ratio=None, hard_negative_min=None,
+        pyramid_count_weight=None, pyramid_levels=None,
     ):
         super().__init__()
         self.density_loss = WeightedDensityLoss(bg_weight=density_bg_weight)
         self.focal_alpha = focal_alpha
         self.focal_gamma = focal_gamma
         self.count_loss = nn.L1Loss()
+        self.pyramid_count_loss = SpatialPyramidCountLoss(
+            levels=pyramid_levels or getattr(cfg, "PYRAMID_LEVELS", (2, 4, 8, 16))
+        )
         self.consistency_loss = CrossConsistencyLoss()
+        self.ot_loss = SinkhornOTLoss(
+            downsample=ot_downsample or cfg.OT_DOWNSAMPLE,
+            epsilon=ot_epsilon or cfg.OT_EPSILON,
+            iterations=ot_iterations or cfg.OT_ITERATIONS,
+        )
 
         self.dw = density_weight
         self.hw = heatmap_weight
         self.cw = count_weight
+        self.pw = getattr(cfg, "PYRAMID_COUNT_WEIGHT", 0.0) if pyramid_count_weight is None else pyramid_count_weight
         self.sw = consistency_weight
         self.ow = offset_weight
         self.bgw = heatmap_bg_weight
         self.center_weight = center_weight
+        self.count_normalizer = count_normalizer
+        self.otw = cfg.OT_WEIGHT if ot_weight is None else ot_weight
+        self.hard_negative_ratio = cfg.HARD_NEGATIVE_RATIO if hard_negative_ratio is None else hard_negative_ratio
+        self.hard_negative_min = cfg.HARD_NEGATIVE_MIN if hard_negative_min is None else hard_negative_min
 
     def forward(self, outputs, gt_density, gt_heatmap, gt_center, gt_offset, gt_offset_mask, gt_count):
         pred_density = outputs["density"]
@@ -68,23 +163,31 @@ class DDPFLoss(nn.Module):
         loss_density = self.density_loss(pred_density, gt_density)
         loss_heatmap = centernet_focal_loss(
             pred_heatmap_logits, gt_heatmap.float(),
-            alpha=self.focal_alpha, gamma=self.focal_gamma
+            alpha=self.focal_alpha, gamma=self.focal_gamma,
+            hard_negative_ratio=self.hard_negative_ratio, hard_negative_min=self.hard_negative_min,
         )
 
         if self.center_weight > 0.0:
             loss_center = centernet_focal_loss(
                 pred_heatmap_logits, gt_center.float(),
-                alpha=self.focal_alpha, gamma=self.focal_gamma
+                alpha=self.focal_alpha, gamma=self.focal_gamma,
+                hard_negative_ratio=self.hard_negative_ratio, hard_negative_min=self.hard_negative_min,
             )
         else:
             loss_center = torch.zeros(1, device=pred_density.device, dtype=torch.float32).squeeze()
 
         pred_count_raw = pred_density.sum(dim=(1, 2, 3)) / cfg.DENSITY_SCALE
         gt_count = gt_count.float()
-        mean_count_norm = max(float(getattr(cfg, 'FIXED_DATASET_MEAN_COUNT', 100.0)), 1.0)
-        loss_count = self.count_loss(pred_count_raw, gt_count) / mean_count_norm
+        mean_count_norm = max(float(self.count_normalizer or getattr(cfg, 'FIXED_DATASET_MEAN_COUNT', 100.0)), 1.0)
+        absolute_count_error = self.count_loss(pred_count_raw, gt_count)
+        loss_count = absolute_count_error / mean_count_norm
+        loss_pyramid = (
+            self.pyramid_count_loss(pred_density, gt_density) / mean_count_norm
+            if self.pw > 0 else pred_density.new_zeros(())
+        )
+        loss_ot = self.ot_loss(pred_density, gt_density) if self.otw > 0 else pred_density.new_zeros(())
 
-        loss_consistency = self.consistency_loss(pred_density, pred_heatmap_logits)
+        loss_consistency = self.consistency_loss(pred_density, pred_heatmap_logits) if self.sw > 0 else pred_density.new_zeros(())
 
         if self.bgw > 0.0:
             bg_mask = (gt_center < 0.5).float()
@@ -101,6 +204,8 @@ class DDPFLoss(nn.Module):
             self.dw * loss_density
             + self.hw * (loss_heatmap + self.center_weight * loss_center + self.bgw * loss_heatmap_bg)
             + self.cw * loss_count
+            + self.pw * loss_pyramid
+            + self.otw * loss_ot
             + self.sw * loss_consistency
             + self.ow * loss_offset
         )
@@ -111,6 +216,12 @@ class DDPFLoss(nn.Module):
             "heatmap_loss"     : self.hw * (loss_heatmap + self.center_weight * loss_center + self.bgw * loss_heatmap_bg),
             "center_loss"      : self.hw * self.center_weight * loss_center,
             "count_loss"       : self.cw * loss_count,
+            "pyramid_count_loss": self.pw * loss_pyramid,
+            "count_loss_absolute": absolute_count_error,
+            "ot_loss"          : self.otw * loss_ot,
+            "density_mse"      : loss_density,
+            "predicted_count"  : pred_count_raw.mean().detach(),
+            "ground_truth_count": gt_count.mean().detach(),
             "consistency_loss" : self.sw * loss_consistency,
             "offset_loss"      : self.ow * loss_offset,
         }

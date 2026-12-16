@@ -4,7 +4,7 @@ This script intentionally does not call the training entry point. It writes
 diagnostics to the requested directory and final-test figures beside it.
 """
 import csv
-import copy
+import gc
 import json
 import os
 import argparse
@@ -23,7 +23,8 @@ from tqdm.auto import tqdm
 import config as cfg
 import utils as ut
 import dataset as ds
-from models import DDPFNet
+from evaluation import predict_scene
+from models import architecture_from_state_dict, build_model
 
 CHECKPOINT = Path("fin/best_balanced_ddpfnet_final_try.pth")
 OUT_DIR = Path("fin/diagnostics_best_balanced_2")
@@ -31,11 +32,11 @@ TARGET_P = 0.75
 TARGET_R = 0.70
 TARGET_F1 = 0.72
 THRESHOLDS = [round(x, 3) for x in np.arange(0.03, 0.301, 0.01)]
-RANKED_THRESHOLDS = [0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.25]
+RANKED_THRESHOLDS = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45]
 MIN_DISTANCES = [2, 3, 4, 5, 6, 7, 8, 10]
 CANDIDATE_DISTANCES = [2, 3, 4]
-FINAL_DISTANCES = [2.0, 2.5, 3.0]
-COUNT_SCALES = [0.80, 0.85, 0.90, 0.95, 1.00]
+FINAL_DISTANCES = [2.0, 2.5, 3.0, 3.5]
+COUNT_SCALES = [0.85, 0.90, 0.95, 1.00, 1.05]
 COUNT_BIASES = [-5, 0, 3, 5]
 
 
@@ -174,20 +175,34 @@ def metrics_from_point_sets(records, point_sets, extractor="standard",
             "per_image": per_image}
 
 
+def extract_points_for_config(heatmap, offset, config, border_mask):
+    threshold = config["threshold"]
+    min_distance = config["min_distance"]
+    if config.get("extractor", "standard") == "ranked":
+        return extract_points_ranked(
+            heatmap, offset, threshold,
+            config.get("candidate_distance") or min_distance,
+            config.get("final_distance") or float(min_distance),
+            border_mask,
+        )
+    return ut.extract_points(heatmap, offset, threshold, min_distance, border_mask)
+
+
 def metrics(records, threshold, min_distance, extractor="standard",
             candidate_distance=None, final_distance=None,
             count_scale=None, count_bias=0):
-    point_sets = []
-    for rec in records:
-        if extractor == "ranked":
-            pts = extract_points_ranked(
-                rec["heatmap"], rec["offset"], threshold,
-                candidate_distance or min_distance,
-                final_distance or float(min_distance), cfg.BORDER_MASK
-            )
-        else:
-            pts = ut.extract_points(rec["heatmap"], rec["offset"], threshold, min_distance, cfg.BORDER_MASK)
-        point_sets.append(pts)
+    border_mask = ut.localization_geometry()["border_mask"]
+    config = {
+        "extractor": extractor,
+        "threshold": threshold,
+        "min_distance": min_distance,
+        "candidate_distance": candidate_distance,
+        "final_distance": final_distance,
+    }
+    point_sets = [
+        extract_points_for_config(rec["heatmap"], rec["offset"], config, border_mask)
+        for rec in records
+    ]
     return metrics_from_point_sets(
         records, point_sets, extractor, threshold, min_distance,
         candidate_distance, final_distance, count_scale, count_bias
@@ -230,30 +245,67 @@ def regression_metrics(records):
 
 
 @torch.no_grad()
-def cache_predictions(model, loader, dataset, label):
+def cache_predictions(model, loader, dataset, label, keep_maps=True, point_config=None):
     records, heat_values = [], []
     amp_dtype = torch.bfloat16 if (cfg.DEVICE.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    use_tta = bool(getattr(cfg, "USE_TTA_FOR_TEST", False))
+    geometry = ut.localization_geometry()
+    border_mask = geometry["border_mask"]
     for index, batch in enumerate(tqdm(loader, desc=f"Caching {label} predictions")):
         images = batch["image"].to(cfg.DEVICE, non_blocking=True)
-        with torch.amp.autocast(device_type=cfg.DEVICE.type, dtype=amp_dtype, enabled=cfg.DEVICE.type == "cuda"):
-            output = model(images)
+        output = predict_scene(model, images, cfg.DEVICE, amp_dtype, use_tta=use_tta)
         density = output["density"].float().cpu().numpy()
-        heatmap = torch.sigmoid(output["heatmap_logits"].float()).cpu().numpy()
+        heatmap = output["heatmap"].float().cpu().numpy()
         offsets = output["offset"].float().cpu().numpy()
         for i in range(images.size(0)):
             # DataLoaders used here have shuffle=False, so this remains aligned to dataset.images.
             ds_index = index * loader.batch_size + i
-            gt_points = batch["points"][i].copy() if len(batch["points"][i]) else np.zeros((0, 2), dtype=np.float32)
-            gt_points *= cfg.OUTPUT_SIZE / cfg.IMAGE_SIZE
-            sigmas = ut.compute_sigmas(gt_points, min_sigma=cfg.HEATMAP_MIN_SIGMA,
-                                      max_sigma=cfg.HEATMAP_MAX_SIGMA, sigma_scale=cfg.HEATMAP_SIGMA_SCALE)
-            records.append({"image_name": os.path.basename(dataset.images[ds_index]), "image": batch["image"][i].numpy(),
-                            "gt_count": float(batch["count"][i]), "pred_count": float(density[i, 0].sum() / cfg.DENSITY_SCALE),
-                            "gt_points": gt_points, "gt_sigmas": sigmas, "density": density[i, 0],
-                            "heatmap": heatmap[i, 0], "offset": offsets[i]})
-            heat_values.append(heatmap[i, 0].ravel())
+            gt_points = batch["loc_points"][i].copy() if len(batch["loc_points"][i]) else np.zeros((0, 2), dtype=np.float32)
+            sigmas = ut.compute_sigmas(gt_points, min_sigma=geometry["min_sigma"],
+                                       max_sigma=geometry["max_sigma"], sigma_scale=geometry["sigma_scale"])
+            record = {
+                "image_name": os.path.basename(dataset.images[ds_index]),
+                "gt_count": float(batch["count"][i]),
+                "pred_count": float(density[i, 0].sum() / cfg.DENSITY_SCALE),
+                "gt_points": gt_points,
+                "gt_sigmas": sigmas,
+            }
+            if keep_maps:
+                record["image"] = batch["image"][i].numpy()
+                record["density"] = density[i, 0]
+                record["heatmap"] = heatmap[i, 0]
+                record["offset"] = offsets[i]
+                heat_values.append(heatmap[i, 0].ravel())
+            elif point_config is not None:
+                record["points"] = extract_points_for_config(heatmap[i, 0], offsets[i], point_config, border_mask)
+            records.append(record)
         del images, output, density, heatmap, offsets
-    return records, np.concatenate(heat_values)
+        if (index + 1) % 25 == 0 and cfg.DEVICE.type == "cuda":
+            torch.cuda.empty_cache()
+    if cfg.DEVICE.type == "cuda":
+        torch.cuda.empty_cache()
+    flat_heat = np.concatenate(heat_values) if heat_values else np.empty(0, dtype=np.float32)
+    return records, flat_heat
+
+
+@torch.no_grad()
+def predict_single_sample_record(model, dataset, sample_index, summary_rec):
+    item = dataset[sample_index]
+    amp_dtype = torch.bfloat16 if (cfg.DEVICE.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    use_tta = bool(getattr(cfg, "USE_TTA_FOR_TEST", False))
+    image_tensor = item["image"].unsqueeze(0).to(cfg.DEVICE, non_blocking=True)
+    output = predict_scene(model, image_tensor, cfg.DEVICE, amp_dtype, use_tta=use_tta)
+    density = output["density"][0, 0].float().cpu().numpy()
+    heatmap = output["heatmap"][0, 0].float().cpu().numpy()
+    del image_tensor, output
+    if cfg.DEVICE.type == "cuda":
+        torch.cuda.empty_cache()
+    return {
+        **summary_rec,
+        "image": item["image"].numpy(),
+        "density": density,
+        "heatmap": heatmap,
+    }
 
 
 def save_visualization(rec, result, out_path):
@@ -277,7 +329,7 @@ def save_visualization(rec, result, out_path):
     fig.tight_layout(); fig.savefig(out_path, dpi=150); plt.close(fig)
 
 
-def save_final_test_artifacts(records, localization_result, artifact_dir):
+def save_final_test_artifacts(records, localization_result, artifact_dir, model=None, dataset=None):
     """Save the three requested final-test artifacts beside the checkpoints."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
     gt_counts = np.asarray([r["gt_count"] for r in records], dtype=float)
@@ -302,7 +354,10 @@ def save_final_test_artifacts(records, localization_result, artifact_dir):
     # A median-error test image is more representative than arbitrarily using
     # the first image in the folder.
     sample_index = int(np.argsort(np.abs(errors))[len(errors) // 2])
-    save_visualization(records[sample_index], localization_result["per_image"][sample_index],
+    sample_rec = records[sample_index]
+    if "image" not in sample_rec and model is not None and dataset is not None:
+        sample_rec = predict_single_sample_record(model, dataset, sample_index, sample_rec)
+    save_visualization(sample_rec, localization_result["per_image"][sample_index],
                        artifact_dir / "prediction_sample.png")
 
 
@@ -334,26 +389,49 @@ def main(checkpoint_path=CHECKPOINT, output_dir=OUT_DIR):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUT_DIR / "validation_visualizations").mkdir(exist_ok=True)
     (OUT_DIR / "failure_cases").mkdir(exist_ok=True)
-    checkpoint = torch.load(CHECKPOINT, map_location=cfg.DEVICE, weights_only=False)
-    print(f"Checkpoint: {CHECKPOINT}\nEpoch: {checkpoint.get('epoch', 'unknown')}\nBest MAE: {checkpoint.get('best_mae', 'unknown')}\nBest F1: {checkpoint.get('best_f1', 'unknown')}\nBest threshold: {checkpoint.get('best_conf_threshold', 'not stored')}\nConfig: {checkpoint.get('config', 'not stored')}")
+    checkpoint = torch.load(CHECKPOINT, map_location="cpu", weights_only=False)
+    saved_config = checkpoint.get("config", {})
+    ckpt_meta = {
+        "epoch": checkpoint.get("epoch"),
+        "best_mae": checkpoint.get("best_mae"),
+        "best_f1": checkpoint.get("best_f1"),
+        "best_conf_threshold": checkpoint.get("best_conf_threshold"),
+    }
+    # Recreate target resolution and geometry when diagnosing any V2 run.
+    cfg.LOCALIZATION_TARGET_SCALE = int(saved_config.get("localization_target_scale", cfg.LOCALIZATION_TARGET_SCALE))
+    if "eval_image_size" in saved_config:
+        cfg.EVAL_IMAGE_SIZE = int(saved_config["eval_image_size"])
+    if "train_crop_from_full" in saved_config:
+        cfg.TRAIN_CROP_FROM_FULL = bool(saved_config["train_crop_from_full"])
+    print(f"Checkpoint: {CHECKPOINT}\nEpoch: {ckpt_meta['epoch'] or 'unknown'}\nBest MAE: {ckpt_meta['best_mae'] if ckpt_meta['best_mae'] is not None else 'unknown'}\nBest F1: {ckpt_meta['best_f1'] if ckpt_meta['best_f1'] is not None else 'unknown'}\nBest threshold: {ckpt_meta['best_conf_threshold'] if ckpt_meta['best_conf_threshold'] is not None else 'not stored'}\nConfig: {saved_config or 'not stored'}")
     (train_loader, val_selection_loader, test_loader,
      _, val_selection_dataset, test_dataset) = ds.build_dataloaders()
     val_calibration_loader, val_calibration_dataset = val_selection_loader, val_selection_dataset
     del train_loader
-    model = DDPFNet(pretrained=False, shared_channels=256).to(cfg.DEVICE)
+    architecture = architecture_from_state_dict(checkpoint["model_state_dict"], saved_config.get("architecture"))
+    model_kwargs = {"localization_target_scale": cfg.LOCALIZATION_TARGET_SCALE,
+                    "dedicated_localization": saved_config.get("v2_dedicated_localization", True),
+                    "localization_head_channels": tuple(saved_config.get("v2_localization_head_channels", cfg.V2_LOCALIZATION_HEAD_CHANNELS)),
+                    "global_count_gate": saved_config.get("v2_global_count_gate", False),
+                    "density_activation": saved_config.get("v2_density_activation", "softplus")} if architecture == "v2" else {}
+    model = build_model(architecture, pretrained=False, **model_kwargs).to(cfg.DEVICE)
     model.load_state_dict(checkpoint["model_state_dict"], strict=False); model.eval()
+    del checkpoint
+    gc.collect()
     print("Checkpoint loaded successfully into DDPFNet.")
     records, heat_values = cache_predictions(model, val_selection_loader, val_selection_dataset, "selection validation")
-    calibration_records, _ = cache_predictions(model, val_calibration_loader, val_calibration_dataset, "calibration validation")
-    base = metrics(records, cfg.PEAK_THRESHOLD, cfg.MIN_DISTANCE); reg = regression_metrics(records)
-    standard_configs = [(t, d) for t in THRESHOLDS for d in MIN_DISTANCES]
+    calibration_records = records if val_calibration_loader is val_selection_loader else cache_predictions(model, val_calibration_loader, val_calibration_dataset, "calibration validation")[0]
+    geometry = ut.localization_geometry()
+    scale = geometry["scale"]
+    base = metrics(records, cfg.PEAK_THRESHOLD, geometry["min_distance"]); reg = regression_metrics(records)
+    standard_configs = [(t, d * scale) for t in THRESHOLDS for d in MIN_DISTANCES]
     standard_sweep = [
         metrics(records, t, d)
         for t, d in tqdm(standard_configs, desc="Standard NMS", unit="config")
     ]
 
     ranked_configs = [
-        (t, cd, fd)
+        (t, cd * scale, fd * scale)
         for t in RANKED_THRESHOLDS
         for cd in CANDIDATE_DISTANCES
         for fd in FINAL_DISTANCES
@@ -363,11 +441,11 @@ def main(checkpoint_path=CHECKPOINT, output_dir=OUT_DIR):
         candidate_distance: [
             build_ranked_candidates(
                 rec["heatmap"], rec["offset"], candidate_distance,
-                RANKED_THRESHOLDS[0], cfg.BORDER_MASK
+                RANKED_THRESHOLDS[0], geometry["border_mask"]
             )
             for rec in records
         ]
-        for candidate_distance in CANDIDATE_DISTANCES
+        for candidate_distance in [distance * scale for distance in CANDIDATE_DISTANCES]
     }
     ranked_sweep = []
     for threshold, candidate_distance, final_distance in tqdm(
@@ -386,7 +464,7 @@ def main(checkpoint_path=CHECKPOINT, output_dir=OUT_DIR):
             final_distance=final_distance
         ))
 
-    ranked_top3 = sorted(
+    ranked_by_f1 = sorted(
         ranked_sweep,
         key=lambda row: (
             row["precision"] >= TARGET_P and row["recall"] >= TARGET_R and row["f1"] >= TARGET_F1,
@@ -395,16 +473,28 @@ def main(checkpoint_path=CHECKPOINT, output_dir=OUT_DIR):
             row["f1"], row["recall"]
         ),
         reverse=True
-    )[:3]
+    )[:6]
+    ranked_by_recall = sorted(
+        [r for r in ranked_sweep if r["precision"] >= 0.35],
+        key=lambda row: (row["recall"], row["f1"]),
+        reverse=True,
+    )[:6]
+    ranked_candidates = []
+    seen_keys = set()
+    for row in ranked_by_f1 + ranked_by_recall:
+        k = (row["threshold"], row["candidate_distance"], row["final_distance"])
+        if k not in seen_keys:
+            seen_keys.add(k)
+            ranked_candidates.append(row)
     count_configs = [
         (ranked_row, scale, bias)
-        for ranked_row in ranked_top3
+        for ranked_row in ranked_candidates
         for scale in COUNT_SCALES
         for bias in COUNT_BIASES
     ]
     count_sweep = []
     for ranked_row, scale, bias in tqdm(
-        count_configs, desc="Count budget (top 3 ranked)", unit="config"
+        count_configs, desc="Count budget (top ranked candidates)", unit="config"
     ):
         config_key = (
             ranked_row["threshold"], ranked_row["candidate_distance"],
@@ -449,20 +539,32 @@ def main(checkpoint_path=CHECKPOINT, output_dir=OUT_DIR):
         for rank, i in enumerate(indices[:10], 1): save_visualization(records[i], selected["per_image"][i], folder / f"{rank:02d}_{records[i]['image_name']}.png")
     hist_stats = {"min":float(heat_values.min()), "max":float(heat_values.max()), "mean":float(heat_values.mean()), "median":float(np.median(heat_values)), **{f"p{q}":float(np.percentile(heat_values,q)) for q in [50,75,90,95,99]}}
     plt.figure(figsize=(7,4)); plt.hist(heat_values, bins=100, range=(0,1)); plt.yscale("log"); plt.xlabel("Heatmap probability"); plt.ylabel("pixels (log)"); plt.tight_layout(); plt.savefig(OUT_DIR / "validation_heatmap_histogram.png", dpi=150); plt.close()
-    test_records, _ = cache_predictions(model, test_loader, test_dataset, "test")
-    test_loc, test_reg_raw = metrics(test_records, selected["threshold"], selected["min_distance"], selected.get("extractor", "standard"), selected.get("candidate_distance"), selected.get("final_distance"), selected.get("count_scale"), selected.get("count_bias", 0)), regression_metrics(test_records)
     calibration_loc = metrics(calibration_records, selected["threshold"], selected["min_distance"], selected.get("extractor", "standard"), selected.get("candidate_distance"), selected.get("final_distance"), selected.get("count_scale"), selected.get("count_bias", 0))
     calibration_reg = regression_metrics(calibration_records)
     calibration = fit_linear_calibration(calibration_records)
-    calibrated_test_records = copy.deepcopy(test_records)
-    for rec in calibrated_test_records:
-        rec["pred_count"] = calibration["slope"] * rec["pred_count"] + calibration["intercept"]
-    test_reg_calibrated = regression_metrics(calibrated_test_records)
-    report = {"model":str(CHECKPOINT), "checkpoint_epoch":checkpoint.get("epoch"), "checkpoint_best_mae":checkpoint.get("best_mae"), "checkpoint_best_f1":checkpoint.get("best_f1"), "checkpoint_best_threshold":checkpoint.get("best_conf_threshold"), "targets":{"precision":TARGET_P,"recall":TARGET_R,"f1":TARGET_F1}, "baseline_validation":{**reg, **{k:v for k,v in base.items() if k != 'per_image'}}, "calibration_validation":{**calibration_reg, **{k:v for k,v in calibration_loc.items() if k != 'per_image'}}, "best_standard_nms":None if not standard_sweep else {k:v for k,v in select_best(standard_sweep).items() if k != 'per_image'}, "best_ranked_nms":{k:v for k,v in mark_targets(best_ranked).items() if k != 'per_image'}, "best_ranked_count_budget":{k:v for k,v in mark_targets(best_count).items() if k != 'per_image'}, "best_validation":{k:v for k,v in mark_targets(selected).items() if k != 'per_image'}, "best_validation_precision_ge_070":None if best_precision is None else {k:v for k,v in mark_targets(best_precision).items() if k != 'per_image'}, "best_validation_recall_ge_065":None if best_recall is None else {k:v for k,v in mark_targets(best_recall).items() if k != 'per_image'}, "best_validation_f1_ge_068":None if best_f1 is None else {k:v for k,v in mark_targets(best_f1).items() if k != 'per_image'}, "best_validation_all_targets":None if best_all_targets is None else {k:v for k,v in mark_targets(best_all_targets).items() if k != 'per_image'}, "heatmap_distribution":hist_stats, "calibration":calibration, "final_test_raw":{**test_reg_raw, **{k:v for k,v in test_loc.items() if k != 'per_image'}}, "final_test_calibrated":test_reg_calibrated}
+
+    # Release validation maps and DataLoader workers before streaming test inference.
+    del records, calibration_records, heat_values, ranked_cache, candidate_cache
+    val_selection_loader = val_calibration_loader = None
+    gc.collect()
+    if cfg.DEVICE.type == "cuda":
+        torch.cuda.empty_cache()
+
+    test_records, _ = cache_predictions(model, test_loader, test_dataset, "test", keep_maps=False, point_config=selected)
+    test_loc = metrics_from_point_sets(
+        test_records, [r["points"] for r in test_records],
+        selected.get("extractor", "standard"), selected["threshold"], selected["min_distance"],
+        selected.get("candidate_distance"), selected.get("final_distance"),
+        selected.get("count_scale"), selected.get("count_bias", 0)
+    )
+    test_reg_raw = regression_metrics(test_records)
+    calibrated_test_counts = [{"gt_count": r["gt_count"], "pred_count": calibration["slope"] * r["pred_count"] + calibration["intercept"]} for r in test_records]
+    test_reg_calibrated = regression_metrics(calibrated_test_counts)
+    report = {"model":str(CHECKPOINT), "checkpoint_epoch":ckpt_meta["epoch"], "checkpoint_best_mae":ckpt_meta["best_mae"], "checkpoint_best_f1":ckpt_meta["best_f1"], "checkpoint_best_threshold":ckpt_meta["best_conf_threshold"], "targets":{"precision":TARGET_P,"recall":TARGET_R,"f1":TARGET_F1}, "baseline_validation":{**reg, **{k:v for k,v in base.items() if k != 'per_image'}}, "calibration_validation":{**calibration_reg, **{k:v for k,v in calibration_loc.items() if k != 'per_image'}}, "best_standard_nms":None if not standard_sweep else {k:v for k,v in select_best(standard_sweep).items() if k != 'per_image'}, "best_ranked_nms":{k:v for k,v in mark_targets(best_ranked).items() if k != 'per_image'}, "best_ranked_count_budget":{k:v for k,v in mark_targets(best_count).items() if k != 'per_image'}, "best_validation":{k:v for k,v in mark_targets(selected).items() if k != 'per_image'}, "best_validation_precision_ge_070":None if best_precision is None else {k:v for k,v in mark_targets(best_precision).items() if k != 'per_image'}, "best_validation_recall_ge_065":None if best_recall is None else {k:v for k,v in mark_targets(best_recall).items() if k != 'per_image'}, "best_validation_f1_ge_068":None if best_f1 is None else {k:v for k,v in mark_targets(best_f1).items() if k != 'per_image'}, "best_validation_all_targets":None if best_all_targets is None else {k:v for k,v in mark_targets(best_all_targets).items() if k != 'per_image'}, "heatmap_distribution":hist_stats, "calibration":calibration, "final_test_raw":{**test_reg_raw, **{k:v for k,v in test_loc.items() if k != 'per_image'}}, "final_test_calibrated":test_reg_calibrated}
     (OUT_DIR / "diagnostics_summary.json").write_text(json.dumps(report, indent=2))
     # All three figures use the final-test predictions and the validation-
     # selected threshold/NMS pair now recorded in diagnostics_summary.json.
-    save_final_test_artifacts(test_records, test_loc, OUT_DIR.parent)
+    save_final_test_artifacts(test_records, test_loc, OUT_DIR.parent, model=model, dataset=test_dataset)
     print(json.dumps(report, indent=2))
 
 if __name__ == "__main__":

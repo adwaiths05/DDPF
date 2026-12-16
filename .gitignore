@@ -53,8 +53,7 @@ rl/data/
 
 # DDPF-Net checkpoints and generated output
 ddpf/fin/
-ddpf/fin_try/
-ddpf/fin_try_baseline/
+ddpf/fin_try*/
 ddpf/final_try/
 ddpf/lasthope/
 ddpf/last_hope_checkpoint/
