@@ -45,25 +45,28 @@ MIN_LR = 1e-6
 LR = BASE_LR
 WEIGHT_DECAY = 1e-4
 GRAD_CLIP = 1.0
-GRAD_ACCUM_STEPS = 8
+GRAD_ACCUM_STEPS = 4
 EARLY_STOPPING_PATIENCE = 50
 IMPROVEMENT_EPS = 1e-4
 MODEL_EMA_DECAY = 0.995
 
-# V2 counting-focused objective balance: spatial pyramid regional count + OT
-# distribution matching + strong background suppression with bounded localization.
+# V2 balanced high-F1 + low-MAE objective: detached density-guided localization
+# with strong focal/dice/hard-background peak supervision and gentle density
+# background weight to avoid undercounting foreground Gaussian tails.
 DENSITY_WEIGHT = 5.0
-DENSITY_BG_WEIGHT = 0.50
+DENSITY_BG_WEIGHT = 0.20
 COUNT_WEIGHT = 16.0
 PYRAMID_COUNT_WEIGHT = 12.0
 PYRAMID_LEVELS = (2, 4, 8, 16)
-HEATMAP_WEIGHT = 0.8
+HEATMAP_WEIGHT = 2.0
 CONSISTENCY_WEIGHT = 0.0
-OFFSET_WEIGHT = 0.25
-CENTER_WEIGHT = 0.25
-HEATMAP_BG_WEIGHT = 0.02
+OFFSET_WEIGHT = 1.5
+CENTER_WEIGHT = 0.0
+HEATMAP_BG_WEIGHT = 0.0
+HARD_BG_WEIGHT = 0.5
+HEATMAP_DICE_WEIGHT = 0.5
 
-FOCAL_ALPHA = 0.85
+FOCAL_ALPHA = 0.90
 FOCAL_GAMMA = 2.0
 # Supervise all background pixels in CenterNet focal loss; top-k negative mining
 # alone leaves unselected background pixels unsupervised and lets them float up.
@@ -77,7 +80,7 @@ DENSITY_SCALE = 100.0
 ARCHITECTURE = "v2"
 
 V1_CHECKPOINT_DIR = os.path.join("fin_try")
-V2_CHECKPOINT_DIR = os.path.join("fin_try_v2_tiled")
+V2_CHECKPOINT_DIR = os.path.join("fin_try_v2_f1")
 # A V2 run never writes into the legacy checkpoint directory.
 CHECKPOINT_DIR = V2_CHECKPOINT_DIR if ARCHITECTURE == "v2" else V1_CHECKPOINT_DIR
 BEST_F1_SAVE_PATH = os.path.join(CHECKPOINT_DIR, "best_f1_ddpfnet.pth")
@@ -89,7 +92,7 @@ DIAGNOSTICS_DIR = os.path.join(CHECKPOINT_DIR, "diagnostics")
 USE_TTA_FOR_VAL = False
 USE_TTA_FOR_TEST = True
 RUN_FINAL_TEST = True
-TRAINING_OBJECTIVE_VERSION = 6
+TRAINING_OBJECTIVE_VERSION = 7
 ANNOTATION_SCALE = 2.0
 
 NUM_FOLDS = 5
@@ -114,24 +117,24 @@ GAUSSIAN_PRESET = "sharp_2_10"
 HEATMAP_MIN_SIGMA = 2.0
 HEATMAP_MAX_SIGMA = 8.0
 HEATMAP_SIGMA_SCALE = 0.15
-# Sharper Gaussian targets for heatmap supervision (evaluation matching stays unchanged).
-HEATMAP_TARGET_MIN_SIGMA = 1.5
-HEATMAP_TARGET_MAX_SIGMA = 5.0
-HEATMAP_TARGET_SIGMA_SCALE = 0.12
+# Balanced Gaussian targets for heatmap supervision (evaluation matching stays unchanged).
+HEATMAP_TARGET_MIN_SIGMA = 2.0
+HEATMAP_TARGET_MAX_SIGMA = 6.5
+HEATMAP_TARGET_SIGMA_SCALE = 0.16
 
-PEAK_THRESHOLD = 0.12
+PEAK_THRESHOLD = 0.25
 ACTIVE_PEAK_THRESHOLD = PEAK_THRESHOLD
 MIN_DISTANCE = 3
 BORDER_MASK = 0
 
 # Include low operating points while a new localisation decoder warms up. The
 # final operating point is still selected exclusively on validation data.
-PEAK_THRESHOLD_SWEEP = [0.01, 0.02, 0.03] + [round(x, 2) for x in np.arange(0.05, 0.61, 0.05)]
+PEAK_THRESHOLD_SWEEP = [0.03, 0.05, 0.10] + [round(x, 3) for x in np.arange(0.125, 0.601, 0.025)] + [0.65, 0.70, 0.75, 0.80]
 
-# Keep checkpoint ranking focused on low MAE while still rewarding localization.
+# Keep checkpoint ranking focused on low MAE while rewarding high localization F1.
 CHECKPOINT_MAE_REFERENCE = 20.0
-CHECKPOINT_COUNT_WEIGHT = 0.75
-CHECKPOINT_F1_WEIGHT = 0.25
+CHECKPOINT_COUNT_WEIGHT = 0.65
+CHECKPOINT_F1_WEIGHT = 0.35
 
 # V2 architecture and objective.  The localization target scale may be raised
 # to two for a high-resolution collision ablation; one preserves V1 memory.
@@ -139,6 +142,7 @@ V2_FEATURE_CHANNELS = 128
 V2_LOCALIZATION_CHANNELS = 96
 V2_DILATIONS = (1, 2, 3)
 V2_DEDICATED_LOCALIZATION = True
+V2_DENSITY_GUIDED_LOCALIZATION = True
 V2_LOCALIZATION_HEAD_CHANNELS = (128, 64)
 V2_GLOBAL_COUNT_GATE = True
 V2_DENSITY_ACTIVATION = "relu"
@@ -159,4 +163,4 @@ RANKED_FINAL_DISTANCE = 2.5
 COUNT_BUDGET_SCALE = None
 COUNT_BUDGET_BIAS = 0.0
 
-EXPERIMENT_NAME = "ddpfnet_v2_tiled_hr_mae7"
+EXPERIMENT_NAME = "ddpfnet_v2_f1_mae"

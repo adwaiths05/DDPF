@@ -119,6 +119,37 @@ def centernet_focal_loss(logits, target, alpha=0.85, gamma=2.0,
         losses.append((pos_term.sum() + hard_neg) / max(num_pos, 1))
     return torch.stack(losses).mean()
 
+
+def hard_background_focal_loss(logits, target, alpha=0.90, gamma=2.0,
+                               bg_thresh=0.1, ratio=16, min_k=512):
+    """Suppress top false peaks strictly outside ground-truth head halos."""
+    pred = torch.sigmoid(logits.float()).clamp(1e-4, 1.0 - 1e-4)
+    pos_inds = target.ge(1.0 - 1e-6).float()
+    bg_mask = target.lt(bg_thresh)
+    neg_weights = torch.pow(1.0 - target, 4)
+    neg_loss = -(1.0 - alpha) * torch.log(1.0 - pred) * torch.pow(pred, gamma) * neg_weights
+    losses = []
+    for neg_term, mask, pos_mask in zip(neg_loss, bg_mask, pos_inds):
+        num_pos = max(int(pos_mask.sum().item()), 1)
+        bg_neg = neg_term[mask]
+        if bg_neg.numel() == 0:
+            losses.append(neg_term.new_zeros(()))
+            continue
+        k = min(bg_neg.numel(), max(int(min_k), int(ratio * num_pos)))
+        losses.append(torch.topk(bg_neg, k=k, sorted=False).values.sum() / num_pos)
+    return torch.stack(losses).mean()
+
+
+def soft_heatmap_dice_loss(logits, target):
+    """Global peak-to-background contrast loss for sharp localization heatmaps."""
+    pred = torch.sigmoid(logits.float())
+    tgt = target.float().clamp(0.0, 1.0)
+    inter = (pred * tgt).sum(dim=(1, 2, 3))
+    denom = pred.pow(2).sum(dim=(1, 2, 3)) + tgt.pow(2).sum(dim=(1, 2, 3))
+    dice = (2.0 * inter + 1e-4) / (denom + 1e-4)
+    return (1.0 - dice).mean()
+
+
 class DDPFLoss(nn.Module):
     def __init__(
         self, density_weight=5.0, heatmap_weight=3.0, count_weight=10.0,
@@ -127,6 +158,7 @@ class DDPFLoss(nn.Module):
         count_normalizer=None, ot_weight=None, ot_downsample=None, ot_epsilon=None, ot_iterations=None,
         hard_negative_ratio=None, hard_negative_min=None,
         pyramid_count_weight=None, pyramid_levels=None,
+        hard_bg_weight=None, heatmap_dice_weight=None,
     ):
         super().__init__()
         self.density_loss = WeightedDensityLoss(bg_weight=density_bg_weight)
@@ -155,6 +187,8 @@ class DDPFLoss(nn.Module):
         self.otw = cfg.OT_WEIGHT if ot_weight is None else ot_weight
         self.hard_negative_ratio = cfg.HARD_NEGATIVE_RATIO if hard_negative_ratio is None else hard_negative_ratio
         self.hard_negative_min = cfg.HARD_NEGATIVE_MIN if hard_negative_min is None else hard_negative_min
+        self.hard_bg_weight = getattr(cfg, "HARD_BG_WEIGHT", 0.0) if hard_bg_weight is None else hard_bg_weight
+        self.heatmap_dice_weight = getattr(cfg, "HEATMAP_DICE_WEIGHT", 0.0) if heatmap_dice_weight is None else heatmap_dice_weight
 
     def forward(self, outputs, gt_density, gt_heatmap, gt_center, gt_offset, gt_offset_mask, gt_count):
         pred_density = outputs["density"]
@@ -200,9 +234,29 @@ class DDPFLoss(nn.Module):
         loss_offset_raw = F.l1_loss(pred_offset, gt_offset, reduction='none')
         loss_offset = (loss_offset_raw * gt_offset_mask).sum() / (gt_offset_mask.sum() + 1e-6)
 
+        loss_hard_bg = (
+            hard_background_focal_loss(
+                pred_heatmap_logits, gt_heatmap.float(),
+                alpha=self.focal_alpha, gamma=self.focal_gamma,
+                min_k=max(int(self.hard_negative_min or 512), 512),
+            )
+            if self.hard_bg_weight > 0.0 else pred_density.new_zeros(())
+        )
+        loss_dice = (
+            soft_heatmap_dice_loss(pred_heatmap_logits, gt_heatmap.float())
+            if self.heatmap_dice_weight > 0.0 else pred_density.new_zeros(())
+        )
+        heatmap_total = (
+            loss_heatmap
+            + self.center_weight * loss_center
+            + self.bgw * loss_heatmap_bg
+            + self.hard_bg_weight * loss_hard_bg
+            + self.heatmap_dice_weight * loss_dice
+        )
+
         total_loss = (
             self.dw * loss_density
-            + self.hw * (loss_heatmap + self.center_weight * loss_center + self.bgw * loss_heatmap_bg)
+            + self.hw * heatmap_total
             + self.cw * loss_count
             + self.pw * loss_pyramid
             + self.otw * loss_ot
@@ -213,7 +267,7 @@ class DDPFLoss(nn.Module):
         return {
             "loss"             : total_loss,
             "density_loss"     : self.dw * loss_density,
-            "heatmap_loss"     : self.hw * (loss_heatmap + self.center_weight * loss_center + self.bgw * loss_heatmap_bg),
+            "heatmap_loss"     : self.hw * heatmap_total,
             "center_loss"      : self.hw * self.center_weight * loss_center,
             "count_loss"       : self.cw * loss_count,
             "pyramid_count_loss": self.pw * loss_pyramid,

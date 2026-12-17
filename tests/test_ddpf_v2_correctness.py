@@ -150,3 +150,45 @@ def test_tiled_scene_prediction_preserves_constant_density_and_v2_runs():
     )
     assert torch.isfinite(losses["loss"])
     losses["loss"].backward()
+
+
+def test_density_guided_localization_isolates_density_decoder_gradients():
+    from models import DDPFNetV2
+    model = DDPFNetV2(pretrained=False, global_count_gate=True, density_guided_localization=True)
+    x = torch.randn(1, 3, 512, 512)
+    out = model(x)
+    loc_only_loss = out["heatmap_logits"].sum() + out["offset"].sum()
+    loc_only_loss.backward()
+    for module in (model.fusion, model.density_decoder, model.density_head, model.count_gate):
+        for param in module.parameters():
+            assert param.grad is None or torch.all(param.grad == 0)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.localization_decoder.parameters())
+
+
+def test_hard_background_and_dice_heatmap_losses_are_finite_and_backprop():
+    from losses import DDPFLoss, hard_background_focal_loss, soft_heatmap_dice_loss
+    logits = torch.zeros(1, 1, 32, 32, requires_grad=True)
+    target = torch.zeros_like(logits)
+    target[:, :, 16, 16] = 1.0
+    target[:, :, 15:18, 15:18] = torch.maximum(target[:, :, 15:18, 15:18], torch.full((1, 1, 3, 3), 0.5))
+    loss_bg = hard_background_focal_loss(logits, target, ratio=8, min_k=16)
+    loss_dice = soft_heatmap_dice_loss(logits, target)
+    assert torch.isfinite(loss_bg) and torch.isfinite(loss_dice)
+    (loss_bg + loss_dice).backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+    assert torch.all(logits.grad[:, :, 15:18, 15:18] <= 0.0)
+
+    out = {
+        "density": torch.ones(1, 1, 32, 32, requires_grad=True),
+        "heatmap_logits": torch.zeros(1, 1, 32, 32, requires_grad=True),
+        "offset": torch.zeros(1, 2, 32, 32, requires_grad=True),
+    }
+    gt_off = torch.zeros(1, 2, 32, 32)
+    gt_mask = torch.zeros(1, 1, 32, 32)
+    gt_mask[:, :, 16, 16] = 1.0
+    losses = DDPFLoss(
+        hard_bg_weight=0.5, heatmap_dice_weight=0.5, center_weight=0.0,
+        heatmap_bg_weight=0.0, pyramid_count_weight=0.0, ot_weight=0.0,
+    )(out, torch.ones(1, 1, 32, 32), target, target, gt_off, gt_mask, torch.tensor([1.0]))
+    assert torch.isfinite(losses["loss"])
+    losses["loss"].backward()

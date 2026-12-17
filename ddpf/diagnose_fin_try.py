@@ -28,14 +28,14 @@ from models import architecture_from_state_dict, build_model
 
 CHECKPOINT = Path("fin/best_balanced_ddpfnet_final_try.pth")
 OUT_DIR = Path("fin/diagnostics_best_balanced_2")
-TARGET_P = 0.75
-TARGET_R = 0.70
-TARGET_F1 = 0.72
-THRESHOLDS = [round(x, 3) for x in np.arange(0.03, 0.301, 0.01)]
-RANKED_THRESHOLDS = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45]
+TARGET_P = 0.80
+TARGET_R = 0.78
+TARGET_F1 = 0.79
+THRESHOLDS = [round(x, 3) for x in np.arange(0.05, 0.701, 0.025)]
+RANKED_THRESHOLDS = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.70]
 MIN_DISTANCES = [2, 3, 4, 5, 6, 7, 8, 10]
 CANDIDATE_DISTANCES = [2, 3, 4]
-FINAL_DISTANCES = [2.0, 2.5, 3.0, 3.5]
+FINAL_DISTANCES = [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0]
 COUNT_SCALES = [0.85, 0.90, 0.95, 1.00, 1.05]
 COUNT_BIASES = [-5, 0, 3, 5]
 
@@ -212,20 +212,11 @@ def metrics(records, threshold, min_distance, extractor="standard",
 def select_best(sweep):
     all_loc_ok = [x for x in sweep if x["precision"] >= TARGET_P and x["recall"] >= TARGET_R and x["f1"] >= TARGET_F1]
     both_pr_ok = [x for x in sweep if x["precision"] >= TARGET_P and x["recall"] >= TARGET_R]
-    precision_ok = [x for x in sweep if x["precision"] >= TARGET_P]
     if all_loc_ok:
         return max(all_loc_ok, key=lambda x: (x["f1"], x["recall"]))
     if both_pr_ok:
         return max(both_pr_ok, key=lambda x: (x["f1"], x["recall"]))
-    if precision_ok:
-        return max(precision_ok, key=lambda x: (x["recall"], x["f1"]))
-    def gap(x):
-        return (
-            max(0.0, TARGET_P - x["precision"])
-            + max(0.0, TARGET_R - x["recall"])
-            + max(0.0, TARGET_F1 - x["f1"])
-        )
-    return min(sweep, key=gap)
+    return max(sweep, key=lambda x: (x["f1"], min(x["precision"], x["recall"])))
 
 
 def fit_linear_calibration(records):
@@ -411,6 +402,7 @@ def main(checkpoint_path=CHECKPOINT, output_dir=OUT_DIR):
     architecture = architecture_from_state_dict(checkpoint["model_state_dict"], saved_config.get("architecture"))
     model_kwargs = {"localization_target_scale": cfg.LOCALIZATION_TARGET_SCALE,
                     "dedicated_localization": saved_config.get("v2_dedicated_localization", True),
+                    "density_guided_localization": saved_config.get("v2_density_guided_localization", False),
                     "localization_head_channels": tuple(saved_config.get("v2_localization_head_channels", cfg.V2_LOCALIZATION_HEAD_CHANNELS)),
                     "global_count_gate": saved_config.get("v2_global_count_gate", False),
                     "density_activation": saved_config.get("v2_density_activation", "softplus")} if architecture == "v2" else {}

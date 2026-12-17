@@ -350,8 +350,8 @@ class DensityDecoderV2(nn.Module):
 
 
 class LocalizationDecoderV2(nn.Module):
-    """Progressive 2x->2x localization pathway with detached multi-scale context."""
-    def __init__(self, channels=96, target_scale=1, context_channels=None):
+    """Progressive 2x->2x localization pathway with detached multi-scale and density priors."""
+    def __init__(self, channels=96, target_scale=1, context_channels=None, density_prior_channels=None):
         super().__init__()
         self.target_scale = target_scale
         self.c1 = nn.Conv2d(96, channels, 1, bias=False)
@@ -365,12 +365,23 @@ class LocalizationDecoderV2(nn.Module):
         merge_in = channels * (5 if self.context_proj is not None else 4)
         self.merge = ConvGNAct(merge_in, channels, kernel_size=1, padding=0)
         self.rgb_stem = nn.Sequential(ConvGNAct(3, 32), ConvGNAct(32, 32))
-        self.half_refine = ConvGNAct(channels + 32, channels)
+        self.prior_proj = (
+            ConvGNAct(density_prior_channels, 32, kernel_size=1, padding=0)
+            if density_prior_channels is not None else None
+        )
+        extra_ch = 64 if self.prior_proj is not None else 32
+        self.half_refine = nn.Sequential(
+            ConvGNAct(channels + extra_ch, channels),
+            ResidualBlock(channels),
+        )
         self.full_refine = nn.Sequential(
-            ConvGNAct(channels + 32, channels), ResidualBlock(channels), SqueezeExcitation(channels)
+            ConvGNAct(channels + extra_ch, channels),
+            ResidualBlock(channels),
+            ResidualBlock(channels),
+            SqueezeExcitation(channels),
         )
 
-    def forward(self, c1, c2, c3, c4, image, fused=None):
+    def forward(self, c1, c2, c3, c4, image, fused=None, density_prior=None):
         target_size = c1.shape[-2:]
         parts = [
             self.c1(c1),
@@ -383,10 +394,20 @@ class LocalizationDecoderV2(nn.Module):
         x = self.merge(torch.cat(parts, dim=1))
         rgb = self.rgb_stem(image)
         rgb_half = F.avg_pool2d(rgb, 2)
-        x = F.interpolate(x, size=rgb_half.shape[-2:], mode="bilinear", align_corners=False)
-        x = self.half_refine(torch.cat([x, rgb_half], dim=1))
+        half_inputs = [F.interpolate(x, size=rgb_half.shape[-2:], mode="bilinear", align_corners=False), rgb_half]
+        full_extra = [rgb]
+        if self.prior_proj is not None:
+            if density_prior is not None:
+                prior_full = self.prior_proj(density_prior)
+                prior_half = F.avg_pool2d(prior_full, 2)
+            else:
+                prior_full = x.new_zeros((x.shape[0], 32, image.shape[-2], image.shape[-1]))
+                prior_half = x.new_zeros((x.shape[0], 32, rgb_half.shape[-2], rgb_half.shape[-1]))
+            half_inputs.append(prior_half)
+            full_extra.append(prior_full)
+        x = self.half_refine(torch.cat(half_inputs, dim=1))
         x = F.interpolate(x, size=image.shape[-2:], mode="bilinear", align_corners=False)
-        x = self.full_refine(torch.cat([x, rgb], dim=1))
+        x = self.full_refine(torch.cat([x] + full_extra, dim=1))
         if self.target_scale != 1:
             x = F.interpolate(x, scale_factor=self.target_scale, mode="bilinear", align_corners=False)
         return x
@@ -405,7 +426,7 @@ class GlobalCountGate(nn.Module):
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, deep_feature):
-        return 0.25 + 1.5 * torch.sigmoid(self.net(deep_feature)).view(-1, 1, 1, 1)
+        return 0.65 + 0.70 * torch.sigmoid(self.net(deep_feature)).view(-1, 1, 1, 1)
 
 
 class DDPFNetV2(nn.Module):
@@ -413,7 +434,7 @@ class DDPFNetV2(nn.Module):
     def __init__(self, pretrained=True, feature_channels=None, localization_channels=None,
                  localization_target_scale=None, dedicated_localization=None,
                  localization_head_channels=None, global_count_gate=None,
-                 density_activation=None):
+                 density_activation=None, density_guided_localization=None):
         super().__init__()
         feature_channels = feature_channels or cfg.V2_FEATURE_CHANNELS
         localization_channels = localization_channels or cfg.V2_LOCALIZATION_CHANNELS
@@ -422,11 +443,20 @@ class DDPFNetV2(nn.Module):
         localization_head_channels = localization_head_channels or cfg.V2_LOCALIZATION_HEAD_CHANNELS
         global_count_gate = cfg.V2_GLOBAL_COUNT_GATE if global_count_gate is None else global_count_gate
         density_activation = density_activation or getattr(cfg, "V2_DENSITY_ACTIVATION", "relu")
+        density_guided_localization = (
+            getattr(cfg, "V2_DENSITY_GUIDED_LOCALIZATION", False)
+            if density_guided_localization is None else bool(density_guided_localization)
+        )
         self.encoder = SwinTinyBackbone(pretrained=pretrained)
         self.fusion = MultiScaleDensityFusion(feature_channels, cfg.V2_DILATIONS)
         self.density_decoder = DensityDecoderV2(feature_channels)
+        density_prior_channels = (feature_channels + 2) if (dedicated_localization and density_guided_localization) else None
         self.localization_decoder = (
-            LocalizationDecoderV2(localization_channels, localization_target_scale, context_channels=feature_channels)
+            LocalizationDecoderV2(
+                localization_channels, localization_target_scale,
+                context_channels=feature_channels,
+                density_prior_channels=density_prior_channels,
+            )
             if dedicated_localization else None
         )
         self.localization_projection = None if dedicated_localization else ConvGNAct(feature_channels, localization_channels, kernel_size=1, padding=0)
@@ -436,6 +466,7 @@ class DDPFNetV2(nn.Module):
         self.count_gate = GlobalCountGate() if global_count_gate else None
         self.localization_target_scale = localization_target_scale
         self.dedicated_localization = dedicated_localization
+        self.density_guided_localization = density_guided_localization
         self.global_count_gate = global_count_gate
         self.density_activation = density_activation
 
@@ -448,14 +479,25 @@ class DDPFNetV2(nn.Module):
         c1, c2, c3, c4 = self.encoder(x)
         fused, _ = self.fusion(c1, c2, c3, c4)
         density_features = self.density_decoder(fused, x)
-        localization_features = (
-            self.localization_decoder(c1, c2, c3, c4, x, fused=fused.detach())
-            if self.localization_decoder is not None else self.localization_projection(density_features)
-        )
         density = self.density_head(density_features)
         count_scale = self.count_gate(c4) if self.count_gate is not None else density.new_ones((density.shape[0], 1, 1, 1))
+        scaled_density = density * count_scale
+        if self.localization_decoder is not None:
+            density_prior = None
+            if self.density_guided_localization:
+                d_det = scaled_density.detach()
+                density_prior = torch.cat([
+                    torch.log1p(d_det.clamp_min(0.0)),
+                    (d_det > 0.05).to(d_det.dtype),
+                    density_features.detach(),
+                ], dim=1)
+            localization_features = self.localization_decoder(
+                c1, c2, c3, c4, x, fused=fused.detach(), density_prior=density_prior
+            )
+        else:
+            localization_features = self.localization_projection(density_features)
         return {
-            "density": density * count_scale,
+            "density": scaled_density,
             "heatmap_logits": self.heatmap_head(localization_features),
             "offset": self.offset_head(localization_features),
             "count_scale": count_scale,

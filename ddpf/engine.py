@@ -506,6 +506,7 @@ def run_training_and_eval():
             "ot_downsample": cfg.OT_DOWNSAMPLE,
             "localization_target_scale": cfg.LOCALIZATION_TARGET_SCALE,
             "v2_dedicated_localization": cfg.V2_DEDICATED_LOCALIZATION,
+            "v2_density_guided_localization": getattr(cfg, "V2_DENSITY_GUIDED_LOCALIZATION", False),
             "v2_localization_head_channels": tuple(cfg.V2_LOCALIZATION_HEAD_CHANNELS),
             "v2_global_count_gate": cfg.V2_GLOBAL_COUNT_GATE,
             "v2_density_activation": getattr(cfg, "V2_DENSITY_ACTIVATION", "relu"),
